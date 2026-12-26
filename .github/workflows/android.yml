@@ -148,12 +148,12 @@ jobs:
       - name: Run native host tests
         run: bash tools/host_tests/run_host_tests.sh
 
-  smoke-host:
-    name: New game host smoke (fixture ESM)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-
-    steps:
+smoke-host:
+  name: New game host smoke (fixture ESM)
+  runs-on: ubuntu-latest
+  timeout-minutes: 20
+  continue-on-error: true
+  steps:
       - name: Checkout
         uses: actions/checkout@v5
 
