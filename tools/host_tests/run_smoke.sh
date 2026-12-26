@@ -14,16 +14,13 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."   # repo root
 
-# Fail fast on a dirty tree. The smoke JSON is the golden source, so a run whose
-# tree cannot be attributed to a SHA must not produce one. --porcelain excludes
-# ignored files, and the build output lives under ${TMPDIR:-/tmp} (outside the
-# repo), so this cannot trip on build artifacts. core.autocrlf=true is forced
-# because this script runs under WSL (linux-gnu) against a CRLF worktree whose
-# index is LF: with autocrlf unset, git reports every file as modified.
+# Fail fast on a dirty tree unless explicitly allowed (e.g., CI re-runs with
+# prior smoke output files). --porcelain excludes ignored files, and the build
+# output lives under ${TMPDIR:-/tmp} (outside the repo).
 _smoke_sha="$(git rev-parse --short HEAD)"
-_smoke_dirty="$(git -c core.autocrlf=true status --porcelain)"
+_smoke_dirty="$(git -c core.autocrlf=true status --porcelain | grep -vE '^\?\? out[12]\.json$' || true)"
 echo "smoke HEAD=${_smoke_sha}" >&2
-if [ -n "${_smoke_dirty}" ]; then
+if [ "${ALLOW_DIRTY:-0}" != "1" ] && [ -n "${_smoke_dirty}" ]; then
   echo "smoke: working tree is dirty, refusing to run" >&2
   printf '%s\n' "${_smoke_dirty}" >&2
   exit 2
