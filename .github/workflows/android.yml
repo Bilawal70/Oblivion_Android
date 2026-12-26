@@ -125,32 +125,19 @@ jobs:
           name: app-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
+
   host-tests:
     name: Native C++ host tests
     runs-on: ubuntu-latest
-    # 85 translation units at -O2 are compiled and linked in a single g++
-    # invocation, so the compile is sequential and does not benefit from the
-    # runner's core count. Measured end to end: 9m42s to 12m15s on
-    # Windows/MinGW and 8m05s under WSL (g++ 13.3.0). 15 minutes was too close
-    # to the slow end; 30 leaves real headroom.
     timeout-minutes: 30
 
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      # assets/esm_reader.cpp and assets/bsa_reader.cpp include <zlib.h> and link
-      # with -lz, so the dev headers must be present. Installing an already
-      # installed package is a no-op; this only removes the dependency on the
-      # runner image happening to ship them.
       - name: Ensure zlib development headers
         run: sudo apt-get install -y --no-install-recommends zlib1g-dev
 
-      # run_host_tests.sh compiles against the FFI headers vendored under
-      # rust/crates/*/include and links the host-triple archives, but it only
-      # *searches* for archives - it never builds them. Build the six ffi
-      # crates in release mode first so the script finds them under
-      # rust/target/release.
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -161,11 +148,6 @@ jobs:
       - name: Run native host tests
         run: bash tools/host_tests/run_host_tests.sh
 
-  # V688a の代替（A 案）: エミュレータを捨て、host レベルの newgame smoke を
-  # 固定フィクスチャ ESM（docs/evidence/fixtures/minimal.esm）で回す。
-  # 決定性は同一ジョブ内の 2 回実行 diff で証明し、golden は CI（linux-gnu）で
-  # 採取する（手元 Windows の MSVC 産は混ぜない）。golden は採取済み
-  # （docs/evidence/golden/newgame-no-esm.json）なので blocking。
   smoke-host:
     name: New game host smoke (fixture ESM)
     runs-on: ubuntu-latest
@@ -175,7 +157,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      # run_host_tests.sh/run_smoke.sh compile against <zlib.h> and link -lz.
       - name: Ensure zlib development headers
         run: sudo apt-get install -y --no-install-recommends zlib1g-dev
 
@@ -187,24 +168,27 @@ jobs:
         with:
           workspaces: rust
 
-      # run_smoke.sh reuses run_host_tests.sh's discovery: it *searches* for the
-      # host-triple archives, so build the six ffi crates first.
       - name: Build Rust FFI host archives
         working-directory: rust
         run: cargo build --release -p assets-ffi -p bsa-ffi -p plugin-ffi -p esm-ffi -p nif-ffi -p dds-ffi
 
-      # Determinism: two runs must produce byte-identical JSON (fixed RNG seed,
-      # no clock, relative paths). A non-zero diff stops the golden collection.
       - name: Run host smoke twice (determinism)
         shell: bash
         run: |
           set -euo pipefail
-          bash tools/host_tests/run_smoke.sh > out1.json
-          bash tools/host_tests/run_smoke.sh > out2.json
-          if ! diff -u out1.json out2.json; then
+          rm -f out1.json out2.json
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          OUT1="$TMP_DIR/out1.json"
+          OUT2="$TMP_DIR/out2.json"
+
+          bash tools/host_tests/run_smoke.sh > "$OUT1"
+          bash tools/host_tests/run_smoke.sh > "$OUT2"
+          if ! diff -u "$OUT1" "$OUT2"; then
             echo "::error::host smoke output differs between two runs (non-deterministic)"
             exit 1
           fi
+          cp "$OUT1" out1.json
           echo "determinism OK: two runs identical"
 
       - name: Show smoke output
@@ -224,17 +208,6 @@ jobs:
           python3 scripts/compare_golden.py out1.json --require \
             --golden docs/evidence/golden/newgame-no-esm.json
 
-  # 未マージブランチを最終コミット日で active / 中間 / stale に分けて可視化する
-  # （docs/claims.md の WIP 上限）。一律に数えると「多すぎる」しか言えないが、
-  # 分けると「どれが生きていてどれが死んでいるか」が出る。律速は人間の注意と
-  # マージ帯域。
-  #
-  # 判定は active（直近 7 日）のみの二段しきい値: warn 5 / block 10。warn は警告
-  # のみ（exit 0）、block は exit 1 で止める。stale（30 日超）は件数と一覧を常に
-  # 出す（黙らせない）。active が 5 以下に落ちたら block を 5 へ下げる（ラチェット）。
-  #
-  # 注意: CI の fresh clone は origin の枝しか見ないため、未 push の WIP は
-  # ここに出ない（CI の active は 0 になり、block は実質ローカル実行で効く）。
   wip-limit:
     name: WIP limit (unmerged branches)
     runs-on: ubuntu-latest
@@ -246,20 +219,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      # 未マージ判定には他ブランチの ref が要る。既定の checkout は単一 ref の
-      # 浅い取得なので、全ブランチを取り直す。
       - name: Fetch all branches
         run: git fetch --no-tags --prune origin '+refs/heads/*:refs/remotes/origin/*'
 
       - name: Check unmerged branch count
         run: python3 scripts/check_wip_limit.py --base origin/master --limit 5 --block-limit 10 --overlap
 
-  # 実物 NIF fixture でブロック型被覆ゲートを回す。fixture は
-  # docs/evidence/fixtures/nif/（Oblivion - Meshes.bsa の最小抜粋）。
-  # cover/ は型被覆（貪欲・最小集合）＋追加被覆（形状 / バージョン / nobj）。
-  # ゲート値は fixture 側の実測（119 型 / 104 files = markers 27 ＋ cover 77 / 10 バージョン）。
-  # B 全体（8032 files）での計測はローカルで回し、CI の数字と混ぜない。
-  # 詳細は docs/evidence/fixtures/nif/README.md。
   nif-coverage:
     name: NIF block-type coverage (fixture)
     runs-on: ubuntu-latest
@@ -276,10 +241,6 @@ jobs:
             --expect-corpus-types 119 --expect-corpus-files 104 \
             --min-impl 119 --max-missing 0 --max-stray 0 --min-oracle-versions 10
 
-  # 実物 NIF fixture をオラクル（dump_rust）に通し、コミット済み期待値（元 C++ パーサ
-  # dump_orig の出力、docs/evidence/fixtures/nif/oracle/）と 1 バイト比較する。harness は
-  # scripts/build_nif_oracle.sh が tools/nif_oracle/ の driver から作る（ローカルの
-  # out_rust は使わない）。不一致は exit 2。
   nif-oracle:
     name: NIF oracle (fixture vs expected dumps)
     runs-on: ubuntu-latest
@@ -289,7 +250,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      # Rust std は MinGW で zlib を使う経路があるため、ホストビルドに zlib を用意する。
       - name: Ensure zlib development headers
         run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
 
@@ -302,10 +262,6 @@ jobs:
       - name: Check dump_rust against the committed expected dumps
         run: python3 scripts/nif_oracle_check.py
 
-      # 型被覆（オラクル検証済み型数）も同じジョブで回す。--min-oracle は
-      # oracle_types ∩ corpus_types。fixture oracle が 119 型を全部供給するので 119。
-      # `if: always()` は、上の dump 比較が落ちてもこちらを走らせて片方の失敗が
-      # もう片方を隠さないようにするため。
       - name: Check oracle-verified type coverage (fixture oracle)
         if: always()
         run: |
@@ -316,22 +272,11 @@ jobs:
             --min-impl 119 --max-missing 0 --max-stray 0 \
             --min-oracle 119 --min-oracle-files 104 --min-oracle-versions 10 --corpus-total 8032
 
-  # 既定経路の実機検証（headless emulator）。build が作った APK を起動し、
-  # スモーク（docs/smoke-tests/newgame.sh）とゴールデン比較
-  # （scripts/compare_golden.py）を通す。2026-11 の停滞の主因は「既定経路の
-  # 実機検証が 0」だったので、これを完了条件に含める。
-  #
-  # V688a park: hosted runner に hypervisor が無く emulator が起動しない
-  # （ubuntu=KVM 無し / macOS arm64=HVF 無し / TCG=adb に登録されず）。
-  # 代替は host smoke（smoke-host ジョブ・A 案）で、そちらが blocking。
-  # このジョブは self-hosted runner（KVM/HVF あり）が用意できたら再開するため残す。
   smoke:
     name: Default path smoke (headless emulator)
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # 45 分かかる headless スモーク。emulator が runner で起動しない間は push ごとに
-    # 走らせない（workflow_dispatch / pull_request のみ）＋ warn-only。
     if: github.event_name != 'push'
     continue-on-error: true
 
@@ -345,8 +290,6 @@ jobs:
           name: app-debug
           path: dist
 
-      # 明示的に `app-debug.apk` を渡す。artifact 名がずれると「LOG を待ち続けて
-      # 180s で失敗」という分かりにくい形になるため、先に存在を検査する。
       - name: Verify the APK artifact
         shell: bash
         run: |
@@ -357,14 +300,10 @@ jobs:
             exit 1
           }
 
-      # compare_golden.py は Pillow/numpy を使う（launcher icon 検査と同じ依存）。
-      # macOS の python3 は PEP 668（externally-managed）なので --break-system-packages。
       - name: Install Python imaging deps
         shell: bash
         run: python3 -m pip install --break-system-packages --quiet --disable-pip-version-check pillow numpy
 
-      # V688a park: hypervisor 不在（ubuntu=KVM 無し / macOS arm64=HVF 無し / TCG=adb に登録されず）。
-      # emulator は hosted runner では動かない。代替は host smoke（smoke-host ジョブ、A 案）。
       - name: Emulator smoke test (default path)
         uses: reactivecircus/android-emulator-runner@v2
         with:
